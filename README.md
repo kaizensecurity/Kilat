@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/kilat.png" alt="Kilat" width="480">
+</p>
+
 # Kilat
 
 A minimal, open-source client for the 1.1.1.1 consumer VPN service — the
