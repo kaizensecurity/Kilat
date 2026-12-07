@@ -58,21 +58,6 @@ What that means in practice:
 6. **You control the version.** No forced auto-update; engines are
    pinned with sha256 checksums in `fetch-engines.sh`.
 
-### Honest trade-offs (know before switching)
-
-- **Unofficial.** The service already broke unofficial WireGuard once;
-  a future API change can break Kilat too. The fix is small (engine
-  pins) but it is maintenance, not a promise.
-- **Single-stream TUN throughput** measured lower than the official
-  app's optimized PacketTunnel on the test machine (≈1.4 MB/s vs
-  ≈4.5 MB/s on a 2 MB single-connection probe). Proxy modes match or
-  beat the official (3.7–5.2 MB/s); multi-stream real-world traffic is
-  not limited the same way.
-- No Teams/MDM/Zero Trust management, no in-app WARP+ purchase flow
-  (binding an existing license key works: `kilat license <key>`).
-- The GUI is macOS-only (AppKit); Linux is CLI-first by design.
-- No auto-update — by choice (see point 6 above).
-
 ---
 
 ## Requirements
@@ -281,29 +266,6 @@ Both platforms are verified end-to-end, not just "should work":
   Wi-Fi → Details → Proxies).
 - **Engines break after an upstream change** — bump the versions +
   sha256 table in `fetch-engines.sh`.
-
-## Removing the official app (~580 MB)
-
-```bash
-osascript -e 'quit app "Cloudflare WARP"'
-sudo rm -rf "/Applications/Cloudflare WARP.app" "/Library/Application Support/Cloudflare"
-rm -rf ~/Library/Logs/Cloudflare \
-       ~/Library/Caches/com.cloudflare.1dot1dot1dot1.macos \
-       ~/Library/Caches/SentryCrash/"Cloudflare WARP" \
-       ~/Library/WebKit/com.cloudflare.1dot1dot1dot1.macos \
-       ~/Library/HTTPStorages/com.cloudflare.1dot1dot1dot1.macos \
-       ~/Library/HTTPStorages/com.cloudflare.1dot1dot1dot1.macos.binarycookies \
-       ~/Library/Preferences/com.cloudflare.1dot1dot1dot1.macos.plist
-# reboot to clear the leftover PacketTunnel system extension + helpers
-```
-
-## Uninstalling Kilat
-
-```bash
-kilat down
-rm /opt/homebrew/bin/kilat        # or /usr/local/bin/kilat
-rm -rf ~/workspace/kilat ~/.config/kilat
-```
 
 ## License & credits
 
