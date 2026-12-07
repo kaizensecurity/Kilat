@@ -1,0 +1,872 @@
+#!/usr/bin/env bash
+#
+# kilat v3.1 — a minimal client for the 1.1.1.1 VPN service
+#
+# Transport: MASQUE (HTTP/3 QUIC to the service edge, CONNECT-IP / RFC 9484).
+# The service rejects unofficial WireGuard handshakes (abuse prevention /
+# MASQUE migration), so legacy WG mode is dead; MASQUE is what the official
+# app itself uses.
+#
+# Platforms: macOS (native) and Linux. Engines: usque (proxy modes, no root)
+# and sing-box-lx (TUN mode, root). GUI is macOS-only (AppKit); on Linux use
+# the CLI.
+#
+# Commands:
+#   kilat register              create a VPN identity (one-time, anonymous)
+#   kilat up [--mode tun|...]  start the VPN (tun = system-wide, default)
+#     --no-dns                      tun: keep system DNS untouched
+#     --mode M --port N --dns --no-system-proxy   proxy modes
+#   kilat down                  stop, restore routes/DNS/proxy
+#   kilat status                account + tunnel + traces in one shot
+#   kilat state                 fast offline state as JSON (for the GUI)
+#   kilat ipinfo                egress ip/colo/warp as JSON (for the GUI)
+#   kilat trace [--direct]      cloudflare trace
+#   kilat account               account details (type, paid tier, license)
+#   kilat license <key>         bind an existing paid-tier license key
+#   kilat verify                pre-flight checks
+#
+# State lives in ~/.config/kilat (device key never leaves this machine).
+
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
+
+PROGRAM="kilat"
+OS_NAME="$(uname -s)"
+IS_MAC=0
+[[ "$OS_NAME" == "Darwin" ]] && IS_MAC=1
+
+# ------------------------------------------------------------ user home
+# Under sudo / `do shell script ... with administrator privileges` we are
+# root with a wrong $HOME; resolve the console user's home instead so engine
+# and state paths still point at the real user's files.
+user_home() {
+  local u="${SUDO_USER:-}" h=""
+  if [[ -z "$u" ]]; then
+    if [[ $IS_MAC -eq 1 ]]; then
+      u="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+    else
+      u="$(logname 2>/dev/null || true)"
+    fi
+  fi
+  if [[ -n "$u" && "$u" != "root" ]]; then
+    if [[ $IS_MAC -eq 1 ]]; then
+      h="$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+    else
+      h="$(getent passwd "$u" 2>/dev/null | cut -d: -f6)"
+    fi
+    [[ -n "$h" ]] && { echo "$h"; return 0; }
+  fi
+  echo "$HOME"
+}
+RUH="$(user_home)"
+
+# ---------------------------------------------------------------- state paths
+if [[ -n "${KITAT_DIR:-}" ]]; then
+  STATE_DIR="$KITAT_DIR"
+elif [[ $EUID -eq 0 ]]; then
+  STATE_DIR="$RUH/.config/kilat"
+else
+  STATE_DIR="$HOME/.config/kilat"
+fi
+ACCOUNT="$STATE_DIR/usque-config.json"
+RUNTIME="$STATE_DIR/runtime.json"
+LOGFILE="$STATE_DIR/usque.log"
+PIDFILE="$STATE_DIR/usque.pid"
+SINGBOX_CONFIG="$STATE_DIR/singbox.json"
+SB_LOG="$STATE_DIR/singbox.log"
+DEFAULT_DNS="1.1.1.1 1.0.0.1"
+
+die()  { echo "$PROGRAM: $*" >&2; exit 1; }
+info() { echo "[*] $*"; }
+
+# engine lookup: candidate must exist AND actually run on this OS
+# (a darwin binary in the tree must not satisfy a linux host and vice versa)
+engine_runs() { [[ -x "${1:-}" ]] && "$1" version >/dev/null 2>&1; }
+
+find_usque() {
+  local c
+  for c in \
+    "$RUH/workspace/kilat/masque/usque" \
+    "$RUH/.local/share/kilat/masque/usque" \
+    /opt/homebrew/bin/usque \
+    /usr/local/bin/usque; do
+    engine_runs "$c" && { echo "$c"; return 0; }
+  done
+  command -v usque 2>/dev/null && return 0
+  return 1
+}
+
+# the lx fork is the only sing-box build with the masque outbound
+find_singbox() {
+  local c
+  for c in \
+    "$RUH"/workspace/kilat/singbox/sing-box-*lx*/sing-box \
+    "$RUH"/workspace/kilat/singbox/sing-box-*/sing-box \
+    "$RUH"/.local/share/kilat/singbox/sing-box-*/sing-box \
+    /opt/homebrew/bin/sing-box \
+    /usr/local/bin/sing-box; do
+    engine_runs "$c" && { echo "$c"; return 0; }
+  done
+  return 1
+}
+
+USQUE="$(find_usque || true)"
+SINGBOX="$(find_singbox || true)"
+
+usque() { "$USQUE" -c "$ACCOUNT" "$@"; }
+
+# ------------------------------------------------------- platform compat
+
+# default gateway + outgoing interface, as "GW IFACE"
+default_route() {
+  if [[ $IS_MAC -eq 1 ]]; then
+    netstat -nr -f inet | awk '$1=="default"{print $2, $4; exit}'
+  else
+    ip route show default 2>/dev/null | awk '{print $3, $5; exit}'
+  fi
+}
+
+add_host_route() { # IP GW  — bypass route so the tunnel spares its own edge
+  if [[ $IS_MAC -eq 1 ]]; then route -n add -host "$1" "$2"; else ip route add "$1/32" via "$2"; fi
+}
+del_host_route() { # IP
+  if [[ $IS_MAC -eq 1 ]]; then route -n delete -host "$1" >/dev/null 2>&1 || true; else ip route del "$1/32" 2>/dev/null || true; fi
+}
+
+# the network service (macOS) / interface (Linux) we touch
+active_service() {
+  if [[ $IS_MAC -eq 1 ]]; then
+    local dev
+    dev="$(netstat -nr -f inet | awk '$1=="default"{print $4; exit}')"
+    [[ -n "$dev" ]] || return 1
+    networksetup -listnetworkserviceorder | awk -v dev="$dev" '
+      /^\*?\([0-9]+\)/ { s=$0; sub(/^\*?\([0-9]+\) */,"",s); sub(/ *$/,"",s); last=s; next }
+      index($0,"Device: ") {
+        d=substr($0, index($0,"Device: ")+8)
+        n=split(d,a,/[),]/)
+        if (a[1]==dev) { print last; exit }
+      }'
+  else
+    default_route | awk '{print $2}'
+  fi
+}
+
+port_listening() {
+  if command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$1" >/dev/null 2>&1
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { exec 3>&- 3<&-; return 0; } || return 1
+  fi
+}
+
+# liveness that also works for root-owned pids from a user shell
+proc_alive() { [[ -n "${1:-}" && "$1" != "0" ]] && ps -p "$1" >/dev/null 2>&1; }
+
+proxy_curl_args() { # MODE PORT -> curl args for reaching the trace endpoint
+  local mode="$1" port="$2"
+  case "$mode" in
+    socks|l4-socks) echo "--socks5-hostname" "127.0.0.1:$port" ;;
+    *)              echo "-x" "http://127.0.0.1:$port" ;;
+  esac
+}
+
+# system DNS: macOS networksetup; Linux resolvectl (systemd-resolved),
+# else plain /etc/resolv.conf rewrite (backup + restore via state dir)
+RESOLV_BAK="$STATE_DIR/resolv.conf.bak"
+dns_get() { # SVC -> blob
+  if [[ $IS_MAC -eq 1 ]]; then
+    networksetup -getdnsservers "$1"
+  elif command -v resolvectl >/dev/null 2>&1; then
+    resolvectl dns "$1" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | tr '\n' ' ' | sed 's/ $//' || true
+  elif [[ -f /etc/resolv.conf && ! -L /etc/resolv.conf ]]; then
+    echo "RESOLVCONF"
+  fi
+}
+dns_set() { # SVC IP...
+  if [[ $IS_MAC -eq 1 ]]; then
+    networksetup -setdnsservers "$1" "${@:2}"
+  elif command -v resolvectl >/dev/null 2>&1; then
+    resolvectl dns "$1" "${@:2}"
+  elif [[ -f /etc/resolv.conf && ! -L /etc/resolv.conf ]]; then
+    cp /etc/resolv.conf "$RESOLV_BAK" 2>/dev/null || return 1
+    : > /etc/resolv.conf
+    local ns
+    for ns in "${@:2}"; do echo "nameserver $ns" >> /etc/resolv.conf; done
+  else
+    return 1
+  fi
+}
+dns_restore() { # SVC BLOB
+  [[ -n "${1:-}" ]] || return 0
+  if [[ $IS_MAC -eq 1 ]]; then
+    if [[ "$2" == *"aren't any"* || -z "$2" ]]; then
+      networksetup -setdnsservers "$1" Empty >/dev/null 2>&1 || info "warn: DNS restore failed — check System Settings"
+    else
+      # shellcheck disable=SC2086
+      networksetup -setdnsservers "$1" $2 >/dev/null 2>&1 || true
+    fi
+  elif command -v resolvectl >/dev/null 2>&1; then
+    if [[ -n "$2" ]]; then
+      # shellcheck disable=SC2086
+      resolvectl dns "$1" $2 >/dev/null 2>&1 || true
+    else
+      resolvectl revert "$1" >/dev/null 2>&1 || true
+    fi
+  elif [[ "$2" == "RESOLVCONF" ]]; then
+    [[ -f "$RESOLV_BAK" ]] && cp "$RESOLV_BAK" /etc/resolv.conf 2>/dev/null || true
+    rm -f "$RESOLV_BAK"
+  fi
+}
+
+# system HTTP(S) proxy: macOS networksetup; Linux best-effort GNOME gsettings.
+# proxy_save sets PROXY_SVC / PROXY_BLOB (blob opaque per OS).
+PROXY_SVC=""; PROXY_BLOB=""
+proxy_save() { # PORT
+  PROXY_SVC=""; PROXY_BLOB=""
+  if [[ $IS_MAC -eq 1 ]]; then
+    PROXY_SVC="$(active_service)" || { info "note: could not detect network service — system proxy untouched"; return 0; }
+    PROXY_BLOB="WEB<<<$(networksetup -getwebproxy "$PROXY_SVC")>>>SEC<<<$(networksetup -getsecurewebproxy "$PROXY_SVC")>>>"
+    networksetup -setwebproxy "$PROXY_SVC" 127.0.0.1 "$1"
+    networksetup -setsecurewebproxy "$PROXY_SVC" 127.0.0.1 "$1"
+  elif command -v gsettings >/dev/null 2>&1 && gsettings get org.gnome.system.proxy mode >/dev/null 2>&1; then
+    PROXY_SVC="gnome"
+    PROXY_BLOB="$(gsettings get org.gnome.system.proxy mode)|$(gsettings get org.gnome.system.proxy.http host)|$(gsettings get org.gnome.system.proxy.http port)|$(gsettings get org.gnome.system.proxy.https host)|$(gsettings get org.gnome.system.proxy.https port)"
+    gsettings set org.gnome.system.proxy mode 'manual'
+    gsettings set org.gnome.system.proxy.http host '127.0.0.1'
+    gsettings set org.gnome.system.proxy.http port "$1"
+    gsettings set org.gnome.system.proxy.https host '127.0.0.1'
+    gsettings set org.gnome.system.proxy.https port "$1"
+  else
+    info "note: no system-proxy backend (GNOME schema) — use export http_proxy=http://127.0.0.1:$1"
+  fi
+}
+proxy_restore() { # SVC BLOB
+  [[ -n "${1:-}" && -n "${2:-}" ]] || return 0
+  if [[ $IS_MAC -eq 1 ]]; then
+    local web sec
+    web="${2#*<<<}";  web="${web%%>>>*}";  web="${web#WEB<<<}"
+    sec="${2#*>>>SEC<<<}"; sec="${sec%%>>>*}"
+    _restore_mac_proxy "$web" "$1" "web"
+    _restore_mac_proxy "$sec" "$1" "secureweb"
+  elif [[ "$1" == "gnome" ]] && command -v gsettings >/dev/null 2>&1; then
+    local IFS='|'
+    read -r m h1 p1 h2 p2 <<<"$2"
+    gsettings set org.gnome.system.proxy mode "$m" 2>/dev/null || true
+    [[ "$m" == *manual* ]] || return 0
+    gsettings set org.gnome.system.proxy.http host "$h1" 2>/dev/null || true
+    gsettings set org.gnome.system.proxy.http port "$p1" 2>/dev/null || true
+    gsettings set org.gnome.system.proxy.https host "$h2" 2>/dev/null || true
+    gsettings set org.gnome.system.proxy.https port "$p2" 2>/dev/null || true
+  fi
+}
+_restore_mac_proxy() { # RAW SERVICE KIND
+  local raw="$1" service="$2" kind="$3" en sv pt
+  [[ -n "$raw" && -n "$service" ]] || return 0
+  en="$(sed -n 's/^Enabled: //p' <<<"$raw" | head -1)"
+  sv="$(sed -n 's/^Server: //p' <<<"$raw" | head -1)"
+  pt="$(sed -n 's/^Port: //p' <<<"$raw" | head -1)"
+  if [[ "$raw" == *"Authenticated Proxy Enabled: 1"* ]]; then
+    info "warn: '$service' had an authenticated $kind proxy — restore it manually"
+    return 0
+  fi
+  # restore the original server/port values even when the proxy was
+  # disabled, so re-enabling it later in System Settings works
+  if [[ -n "$sv" ]]; then
+    networksetup "-set${kind}proxy" "$service" "$sv" "$pt" >/dev/null 2>&1 || true
+  fi
+  if [[ "$en" == "Yes" && -n "$sv" ]]; then
+    networksetup "-set${kind}proxystate" "$service" on >/dev/null 2>&1 || true
+  else
+    networksetup "-set${kind}proxystate" "$service" off >/dev/null 2>&1 || true
+  fi
+}
+
+# ------------------------------------------------------------ register
+cmd_register() {
+  local force=0 name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) force=1 ;;
+      --name)  name="$2"; shift ;;
+      *) die "register: unknown option $1" ;;
+    esac
+    shift
+  done
+  [[ -n "$USQUE" ]] || die "usque engine not found — run fetch-engines.sh first"
+  if [[ -f "$ACCOUNT" && $force -eq 0 ]]; then
+    info "already registered: device $(jq -r '.id // "?"' "$ACCOUNT" 2>/dev/null)"
+    info "use --force to register a fresh identity"
+    return 0
+  fi
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+  local args=(register --accept-tos)
+  [[ -n "$name" ]] && args+=(--name "$name")
+  usque "${args[@]}" || die "registration failed"
+  chmod 600 "$ACCOUNT"
+  info "registered. account:"
+  usque account info 2>/dev/null | sed 's/^/  /' || true
+  info "next: kilat up"
+}
+
+# ------------------------------------------------------------- sing-box tun
+gen_singbox_config() {
+  local ep4 pub
+  ep4="$(jq -r '.endpoint_v4' "$ACCOUNT")"
+  [[ -n "$ep4" && "$ep4" != "null" ]] || die "account config has no endpoint_v4"
+  [[ "$(jq -r '.ipv6 // "null"' "$ACCOUNT")" != "null" ]] || die "account config has no ipv6 address"
+  # usque stores the edge key as PEM; sing-box wants base64 of the DER
+  pub="$(jq -r '.endpoint_pub_key' "$ACCOUNT" | openssl pkey -pubin -outform DER 2>/dev/null | base64 | tr -d '\n')"
+  [[ -n "$pub" ]] || die "could not convert endpoint public key (PEM -> base64 DER)"
+  jq -n --slurpfile c "$ACCOUNT" --arg pub "$pub" --arg ep4 "$ep4" '
+    ($c[0]) as $w |
+    {
+      log: {level:"info", timestamp:true},
+      dns: {servers:[{type:"https", tag:"remote", server:"1.1.1.1", server_port:443,
+                      path:"/dns-query", detour:"edge"}]},
+      inbounds:[{type:"tun", tag:"tun-in",
+                 address:["172.19.0.1/30","fdfe:dcba:9876::1/126"],
+                 auto_route:true, strict_route:false, stack:"mixed"}],
+      outbounds:[{type:"masque", tag:"edge",
+                  server:$ep4, server_port:443,
+                  private_key:$w.private_key,
+                  public_key:$pub,
+                  ip:($w.ipv4 + "/32"),
+                  ipv6:($w.ipv6 + "/128"),
+                  profile:"cloudflare", vhttp:"auto"}],
+      route:{final:"edge"}
+    }' > "$SINGBOX_CONFIG"
+  chmod 600 "$SINGBOX_CONFIG"
+}
+
+cmd_up_tun() {  # runs as root
+  local usedns=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-dns) usedns=0 ;;
+      *) die "up --mode tun: unknown option $1" ;;
+    esac
+    shift
+  done
+  [[ -f "$ACCOUNT" ]] || die "not registered — run: kilat register"
+  [[ -f "$RUNTIME" ]] && die "already up (mode $(jq -r '.mode' "$RUNTIME")) — run: kilat down"
+  [[ -n "$SINGBOX" ]] || die "sing-box engine not found (need a sing-box-lx build with masque) — run fetch-engines.sh"
+
+  local ep4 gw iface
+  ep4="$(jq -r '.endpoint_v4' "$ACCOUNT")"
+  read -r gw iface <<<"$(default_route)"
+  [[ -n "$ep4" && "$ep4" != "null" ]] || die "account config has no endpoint_v4"
+  [[ -n "$gw" ]] || die "no default gateway found"
+
+  gen_singbox_config
+
+  # /32 bypass so the tunnel does NOT swallow sing-box's own connection to
+  # the MASQUE edge (without it the handshake loops into the tun = deadlock)
+  del_host_route "$ep4"
+  add_host_route "$ep4" "$gw" >/dev/null 2>&1 \
+    || info "warn: could not add endpoint bypass route ($ep4 via $gw)"
+
+  info "starting sing-box (MASQUE TUN, endpoint $ep4 via $gw dev $iface) ..."
+  : > "$SB_LOG"
+  # NOTE: no nohup — under `do shell script` there is no controlling tty and
+  # macOS nohup dies with "can't detach from console". Plain & with redirected
+  # I/O survives: the script exits, sing-box reparents to launchd/init.
+  "$SINGBOX" run -c "$SINGBOX_CONFIG" >>"$SB_LOG" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PIDFILE"
+
+  # sing-box dials the MASQUE edge lazily (on the first packet into the tun),
+  # so fire a probe packet to make the tunnel establish even when no system
+  # traffic happens yet (containers, idle machines)
+  curl -s --max-time 3 -o /dev/null http://1.1.1.1/ || true
+
+  # wait for the MASQUE tunnel to establish (up to 15s)
+  local i=0 ok=0
+  while [[ $i -lt 30 ]]; do
+    if grep -q "tunnel established" "$SB_LOG" 2>/dev/null; then ok=1; break; fi
+    if [[ $i -gt 0 && $((i % 6)) -eq 0 ]]; then
+      curl -s --max-time 3 -o /dev/null http://1.1.1.1/ || true
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      tail -8 "$SB_LOG" >&2 || true
+      del_host_route "$ep4"
+      rm -f "$PIDFILE"
+      die "sing-box exited during startup"
+    fi
+    sleep 0.5; i=$((i+1))
+  done
+  if [[ $ok -ne 1 ]]; then
+    tail -8 "$SB_LOG" >&2 || true
+    del_host_route "$ep4"
+    kill "$pid" 2>/dev/null || true
+    rm -f "$PIDFILE"
+    die "MASQUE tunnel did not establish within 15s — log: $SB_LOG"
+  fi
+  info "MASQUE tunnel established"
+
+  # system DNS -> 1.1.1.1 (official-app behaviour; queries ride the tunnel).
+  # Done BEFORE the self-check because the self-check's curl needs DNS.
+  local dns_service="" dns_backup=""
+  if [[ $usedns -eq 1 ]]; then
+    if dns_service="$(active_service)"; then
+      # SC2086: intentional — DEFAULT_DNS is space-separated into two args
+      # shellcheck disable=SC2086
+      if dns_backup="$(dns_get "$dns_service")" && dns_set "$dns_service" $DEFAULT_DNS; then
+        info "system DNS on '$dns_service' -> $DEFAULT_DNS through the tunnel (restored on down)"
+      else
+        info "note: could not change system DNS on this system — DNS left untouched"
+      fi
+    else
+      info "warn: could not detect active network — DNS left untouched"
+    fi
+  fi
+
+  # self-check: does system traffic egress via the VPN?
+  local chk warpstate selfcheck="fail"
+  chk="$(curl -sS --max-time 12 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  warpstate="$(grep -E '^warp=' <<<"$chk" | cut -d= -f2 || true)"
+  if [[ "$warpstate" == "on" || "$warpstate" == "plus" ]]; then
+    selfcheck="ok"
+    info "self-check OK: warp=$warpstate — system-wide VPN is live"
+  else
+    info "warn: tunnel up but self-check incomplete — try: kilat trace"
+  fi
+
+  # NOTE: no chmod — created as root, but must stay readable by the user
+  # (GUI/status polling runs as the user). It holds no secrets.
+  jq -n --argjson pid "$pid" --arg ep "$ep4" --arg gw "$gw" \
+        --arg cfg "$SINGBOX_CONFIG" --arg svc "$dns_service" --arg bk "$dns_backup" --arg sc "$selfcheck" \
+    '{mode:"tun", pid:$pid, endpoint:$ep, gateway:$gw, singbox_config:$cfg,
+      dns_service:$svc, dns_backup:$bk, selfcheck:$sc, up_at:(now|todate)}' \
+    > "$RUNTIME"
+
+  info "System VPN up (MASQUE/TUN) — every app, every protocol, no per-app config"
+  info "verify: kilat trace"
+}
+
+# ------------------------------------------------------------------ up
+cmd_up() {
+  local -a RAW=("$@")
+  local mode="tun" port="" usedns=0 no_dns=0 sysproxy=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --mode) mode="$2"; shift ;;
+      --port) port="$2"; shift ;;
+      --dns) usedns=1 ;;
+      --no-dns) no_dns=1 ;;
+      --no-system-proxy) sysproxy=0 ;;
+      *) die "up: unknown option $1" ;;
+    esac
+    shift
+  done
+
+  if [[ "$mode" == "tun" ]]; then
+    if [[ $EUID -ne 0 ]]; then
+      command -v sudo >/dev/null 2>&1 || die "tun mode needs root — re-run with sudo"
+      info "system VPN (tun) needs root — re-running with sudo"
+      exec sudo env KITAT_DIR="$STATE_DIR" bash "$0" up "${RAW[@]}"
+    fi
+    if [[ $no_dns -eq 1 ]]; then cmd_up_tun --no-dns; else cmd_up_tun; fi
+    return 0
+  fi
+
+  # ---- proxy modes (usque, no root) ----
+  [[ -n "$USQUE" ]] || die "usque engine not found — run fetch-engines.sh first"
+  [[ -f "$ACCOUNT" ]] || die "not registered — run: kilat register"
+  [[ -f "$RUNTIME" ]] && die "already up (mode $(jq -r '.mode' "$RUNTIME")) — run: kilat down"
+
+  local sub
+  case "$mode" in
+    http)     sub="http-proxy";  [[ -z "$port" ]] && port=18080 ;;
+    socks)    sub="socks";       [[ -z "$port" ]] && port=1088 ;;
+    l4-http)  sub="l4-http-proxy"; [[ -z "$port" ]] && port=18080 ;;
+    l4-socks) sub="l4-socks";    [[ -z "$port" ]] && port=1088 ;;
+    *) die "unknown mode: $mode (tun|http|socks|l4-http|l4-socks)" ;;
+  esac
+
+  if port_listening "$port"; then
+    die "port $port is already in use — pick another with --port"
+  fi
+
+  info "starting usque $sub on 127.0.0.1:$port ..."
+  : > "$LOGFILE"
+  # shellcheck disable=SC2086
+  "$USQUE" -c "$ACCOUNT" "$sub" -b 127.0.0.1 -p "$port" >>"$LOGFILE" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$PIDFILE"
+
+  # wait for the listener
+  local i=0
+  while [[ $i -lt 40 ]]; do
+    if port_listening "$port"; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      tail -5 "$LOGFILE" >&2 || true
+      die "usque exited during startup"
+    fi
+    sleep 0.25
+    i=$((i+1))
+  done
+  port_listening "$port" || { tail -5 "$LOGFILE" >&2 || true; die "proxy did not start listening on $port"; }
+
+  # self-check: does traffic actually egress via the VPN?
+  local chk warpstate
+  # shellcheck disable=SC2046
+  chk="$(curl -s --max-time 15 $(proxy_curl_args "$mode" "$port") https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  warpstate="$(grep -E '^warp=' <<<"$chk" | cut -d= -f2 || true)"
+  local selfcheck="fail"
+  if [[ "$warpstate" == "on" || "$warpstate" == "plus" ]]; then
+    selfcheck="ok"
+    info "self-check OK: warp=$warpstate through MASQUE"
+  else
+    info "warn: proxy is listening but traffic did not egress via the VPN yet."
+    info "      first connection can take a few seconds; check: kilat trace"
+    info "      log: $LOGFILE"
+  fi
+
+  # system HTTP(S) proxy (http-family modes only; SOCKS can't be a system proxy)
+  local proxy_backup=""
+  case "$mode" in
+    http|l4-http)
+      if [[ $sysproxy -eq 1 ]]; then
+        proxy_save "$port"
+        [[ -n "$PROXY_SVC" ]] && info "system proxy ($PROXY_SVC) -> 127.0.0.1:$port (restored on down)"
+        proxy_backup="$PROXY_BLOB"
+      fi
+      ;;
+  esac
+
+  # optional system DNS
+  local dns_service="" dns_backup=""
+  if [[ $usedns -eq 1 ]]; then
+    dns_service="$(active_service)" || die "could not detect active network for DNS"
+    dns_backup="$(dns_get "$dns_service")"
+    # SC2086: intentional — DEFAULT_DNS is space-separated into two args
+    # shellcheck disable=SC2086
+    dns_set "$dns_service" $DEFAULT_DNS || die "could not change system DNS on this system"
+    info "system DNS on '$dns_service' -> $DEFAULT_DNS (restored on down)"
+  fi
+
+  jq -n --arg mode "$mode" --argjson port "$port" --argjson pid "$pid" \
+        --arg svc "$PROXY_SVC" --arg pb "$proxy_backup" \
+        --arg dsvc "$dns_service" --arg bk "$dns_backup" --arg sc "$selfcheck" \
+    '{mode:$mode, port:$port, pid:$pid, proxy_service:$svc, proxy_backup:$pb,
+      dns_service:$dsvc, dns_backup:$bk, selfcheck:$sc, up_at:(now|todate)}' \
+    > "$RUNTIME"
+
+  info "VPN (MASQUE) up: $mode proxy on 127.0.0.1:$port"
+  [[ "$mode" == "socks" || "$mode" == "l4-socks" ]] && \
+    info "note: SOCKS mode — point apps at socks5://127.0.0.1:$port (no system proxy)"
+  info "verify: kilat trace"
+}
+
+# ---------------------------------------------------------------- down
+cmd_down() {
+  [[ -f "$RUNTIME" ]] || die "kilat is not up"
+  local rmode
+  rmode="$(jq -r '.mode' "$RUNTIME")"
+  if [[ "$rmode" == "tun" && $EUID -ne 0 ]]; then
+    command -v sudo >/dev/null 2>&1 || die "tun teardown needs root — re-run with sudo"
+    info "system VPN teardown needs root — re-running with sudo"
+    exec sudo env KITAT_DIR="$STATE_DIR" bash "$0" down
+  fi
+
+  local mode port pid svc ep dns_svc dns_backup pb
+  mode="$(jq -r '.mode' "$RUNTIME")"
+  port="$(jq -r '.port // 0' "$RUNTIME")"
+  pid="$(jq -r '.pid // 0' "$RUNTIME")"
+  ep="$(jq -r '.endpoint // ""' "$RUNTIME")"
+  svc="$(jq -r '.proxy_service // ""' "$RUNTIME")"
+  pb="$(jq -r '.proxy_backup // ""' "$RUNTIME")"
+  dns_svc="$(jq -r '.dns_service // ""' "$RUNTIME")"
+  dns_backup="$(jq -r '.dns_backup // ""' "$RUNTIME")"
+
+  if [[ "$mode" == "tun" ]]; then
+    # stop sing-box (it removes its own routes on TERM)
+    if proc_alive "$pid"; then
+      kill "$pid" 2>/dev/null || true
+      local i=0
+      while [[ $i -lt 16 ]]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.25
+        i=$((i+1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        info "sing-box still alive — force killing"
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+    fi
+    # remove the endpoint bypass route we added at up time
+    [[ -n "$ep" ]] && del_host_route "$ep"
+    info "system VPN (TUN) stopped — routes removed"
+  else
+    # stop the proxy engine
+    if proc_alive "$pid"; then
+      kill "$pid" 2>/dev/null || true
+      local i=0
+      while [[ $i -lt 20 ]]; do
+        port_listening "$port" || break
+        sleep 0.25
+        i=$((i+1))
+      done
+      if port_listening "$port"; then
+        info "process still alive — force killing"
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+    fi
+    # belt and braces: anything still bound to the port
+    if command -v lsof >/dev/null 2>&1; then
+      local leftover
+      leftover="$(lsof -ti tcp:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+      if [[ -n "$leftover" ]]; then
+        info "killing leftover listener(s): $leftover"
+        # shellcheck disable=SC2086
+        kill $leftover 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  [[ -n "$svc" ]] && {
+    proxy_restore "$svc" "$pb"
+    info "restored system proxy settings ($svc)"
+  }
+
+  if [[ -n "$dns_svc" ]]; then
+    dns_restore "$dns_svc" "$dns_backup"
+    info "restored system DNS on '$dns_svc'"
+  fi
+
+  rm -f "$RUNTIME" "$PIDFILE"
+  info "VPN down"
+}
+
+# ---------------------------------------------------------------- status
+cmd_status() {
+  echo "== account"
+  if [[ -f "$ACCOUNT" ]]; then
+    usque account info 2>/dev/null | sed 's/^/  /' || echo "  device $(jq -r '.id' "$ACCOUNT") (API unreachable)"
+  else
+    echo "  not registered — run: kilat register"
+  fi
+  echo "== tunnel"
+  if [[ -f "$RUNTIME" ]]; then
+    local mode pid svc ep up_at state="down"
+    mode="$(jq -r '.mode' "$RUNTIME")"
+    pid="$(jq -r '.pid // 0' "$RUNTIME")"
+    svc="$(jq -r '.proxy_service // ""' "$RUNTIME")"
+    ep="$(jq -r '.endpoint // ""' "$RUNTIME")"
+    up_at="$(jq -r '.up_at' "$RUNTIME")"
+    if proc_alive "$pid"; then
+      if [[ "$mode" == "tun" ]]; then
+        state="up"
+      else
+        port_listening "$(jq -r '.port' "$RUNTIME")" && state="up"
+      fi
+    fi
+    if [[ "$mode" == "tun" ]]; then
+      echo "  kilat: $state — system VPN (TUN) via edge $ep (pid $pid, since $up_at)"
+    else
+      echo "  kilat: $state — $mode proxy on 127.0.0.1:$(jq -r '.port' "$RUNTIME") (pid $pid, since $up_at)"
+      [[ -n "$svc" ]] && echo "  system proxy: '$svc' -> 127.0.0.1:$(jq -r '.port' "$RUNTIME")"
+    fi
+    [[ -n "$(jq -r '.dns_service // ""' "$RUNTIME")" ]] && \
+      echo "  system DNS: '$(jq -r '.dns_service' "$RUNTIME")' -> $DEFAULT_DNS (through the VPN)"
+  else
+    echo "  kilat: down"
+  fi
+  if pgrep -fl 'CloudflareWARP' >/dev/null 2>&1; then
+    echo "  note: the official 1.1.1.1 app is also running (can coexist, but why)"
+  fi
+  echo "== traces"
+  cmd_trace --internal
+}
+
+# fast offline state for the GUI: no network calls, prints one JSON object
+cmd_state() {
+  local up=0 mode="" port=0 pid="" sc="" svc="" dns="" ep=""
+  if [[ -f "$RUNTIME" ]]; then
+    pid="$(jq -r '.pid // 0' "$RUNTIME")"
+    mode="$(jq -r '.mode // ""' "$RUNTIME")"
+    port="$(jq -r '.port // 0' "$RUNTIME")"
+    sc="$(jq -r '.selfcheck // ""' "$RUNTIME")"
+    svc="$(jq -r '.proxy_service // ""' "$RUNTIME")"
+    dns="$(jq -r '.dns_service // ""' "$RUNTIME")"
+    ep="$(jq -r '.endpoint // ""' "$RUNTIME")"
+    if proc_alive "$pid"; then
+      if [[ "$mode" == "tun" ]] || port_listening "$port"; then
+        up=1
+      fi
+    fi
+  fi
+  jq -n --argjson up "$up" --arg mode "$mode" --argjson port "$port" \
+        --arg sc "$sc" --arg svc "$svc" --arg dns "$dns" --arg ep "$ep" \
+    '{up:($up==1), mode:$mode, port:$port, selfcheck:$sc,
+      proxy_service:$svc, dns_service:$dns, endpoint:$ep}'
+}
+
+# ---------------------------------------------------------------- ipinfo
+# fast JSON for the GUI: current egress IP / colo / warp state through
+# whatever transport is active (tun = direct curl, proxy = via proxy)
+cmd_ipinfo() {
+  local up=0
+  local -a curlargs=()
+  if [[ -f "$RUNTIME" ]]; then
+    local mode pid port
+    mode="$(jq -r '.mode' "$RUNTIME")"
+    pid="$(jq -r '.pid // 0' "$RUNTIME")"
+    port="$(jq -r '.port // 0' "$RUNTIME")"
+    if proc_alive "$pid"; then
+      up=1
+      if [[ "$mode" != "tun" ]]; then
+        local -a pa
+        read -r -a pa <<<"$(proxy_curl_args "$mode" "$port")"
+        curlargs=("${pa[@]}")
+      fi
+    fi
+  fi
+  local out
+  # shellcheck disable=SC2086
+  out="$(curl -s --max-time 8 ${curlargs[@]+"${curlargs[@]}"} https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  jq -n --argjson up "$up" \
+        --arg ip "$(grep -E '^ip=' <<<"$out" | cut -d= -f2-)" \
+        --arg warp "$(grep -E '^warp=' <<<"$out" | cut -d= -f2)" \
+        --arg colo "$(grep -E '^colo=' <<<"$out" | cut -d= -f2)" \
+        --arg loc "$(grep -E '^loc=' <<<"$out" | cut -d= -f2)" \
+    '{up:($up==1), ip:$ip, warp:$warp, colo:$colo, loc:$loc}'
+}
+
+cmd_trace() {
+  local direct=0
+  [[ "${1:-}" == "--direct" ]] && direct=1
+  [[ "${1:-}" == "--internal" ]] && direct=0
+  local out
+  if [[ $direct -eq 0 && -f "$RUNTIME" ]]; then
+    local mode port
+    mode="$(jq -r '.mode' "$RUNTIME")"
+    if [[ "$mode" == "tun" ]]; then
+      out="$(curl -sS --max-time 12 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+      if [[ -n "$out" ]]; then
+        echo "  via system VPN (TUN):"
+        grep -E '^(ip|warp|colo|loc)=' <<<"$out" | sed 's/^/    /'
+        return 0
+      fi
+      echo "  via system VPN (TUN): FAILED (tunnel up but no response — check: kilat status)"
+    else
+      port="$(jq -r '.port' "$RUNTIME")"
+      # shellcheck disable=SC2046
+      out="$(curl -s --max-time 12 $(proxy_curl_args "$mode" "$port") https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+      if [[ -n "$out" ]]; then
+        echo "  via MASQUE proxy:"
+        grep -E '^(ip|warp|colo|loc)=' <<<"$out" | sed 's/^/    /'
+        return 0
+      fi
+      echo "  via MASQUE proxy: FAILED (proxy up but no response — check: kilat status)"
+    fi
+  fi
+  out="$(curl -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  if [[ -n "$out" ]]; then
+    echo "  direct:"
+    grep -E '^(ip|warp|colo|loc)=' <<<"$out" | sed 's/^/    /'
+  else
+    die "trace request failed (network down?)"
+  fi
+}
+
+# ------------------------------------------------------- account / license
+cmd_account() {
+  [[ -f "$ACCOUNT" ]] || die "not registered"
+  usque account info || die "account info failed"
+}
+
+cmd_license() {
+  local key="${1:-}"
+  [[ -n "$key" ]] || die "usage: kilat license <key>   (format: xxxxxxxx-xxxxxxxx-xxxxxxxx)"
+  [[ -f "$ACCOUNT" ]] || die "not registered"
+  usque account set "$key" && info "bound — verify with: kilat trace (warp=plus)"
+}
+
+# ---------------------------------------------------------------- verify
+cmd_verify() {
+  local ok=1
+  if [[ -n "$USQUE" ]]; then
+    echo "  ok   usque engine: $USQUE ($("$USQUE" version 2>/dev/null | head -1))"
+  else
+    echo "  MISS usque engine — run fetch-engines.sh"; ok=0
+  fi
+  if [[ -n "$SINGBOX" ]]; then
+    echo "  ok   sing-box engine: $SINGBOX"
+  else
+    echo "  warn sing-box engine not found — needed for TUN mode; run fetch-engines.sh"
+  fi
+  if [[ -f "$ACCOUNT" ]]; then
+    echo "  ok   registered: device $(jq -r '.id' "$ACCOUNT" 2>/dev/null)"
+  else
+    echo "  MISS not registered — run: kilat register"; ok=0
+  fi
+  if [[ -f "$RUNTIME" ]]; then
+    local rmode
+    rmode="$(jq -r '.mode' "$RUNTIME")"
+    if [[ "$rmode" == "tun" ]]; then
+      echo "  info system VPN currently UP: tun via edge $(jq -r '.endpoint' "$RUNTIME")"
+    else
+      echo "  info proxy currently UP: $(jq -r '"\(.mode) on 127.0.0.1:\(.port)"' "$RUNTIME")"
+    fi
+  else
+    echo "  info kilat down"
+  fi
+  local svc
+  if svc="$(active_service)"; then
+    echo "  ok   active network: $svc"
+  else
+    echo "  MISS could not detect active network"; ok=0
+  fi
+  echo "  info platform: $OS_NAME $(uname -m)"
+  echo "  info state dir: $STATE_DIR ($(du -sh "$STATE_DIR" 2>/dev/null | cut -f1))"
+  if [[ $ok -eq 1 ]]; then
+    echo "ready — bring it up:  kilat up"
+  else
+    exit 1
+  fi
+}
+
+# ------------------------------------------------------------------ main
+usage() {
+  cat <<EOF
+$PROGRAM v3.1 — minimal client for the 1.1.1.1 VPN service (MASQUE) — macOS + Linux
+
+  register             create a VPN identity (one-time, anonymous)
+  up [--mode M] [opts] start the VPN
+                       modes: tun  (default — system-wide VPN, like the
+                              official app; needs root, sets 1.1.1.1 DNS,
+                              --no-dns to keep your DNS)
+                             http / socks / l4-http / l4-socks
+                              (proxy-only, no root; --port N, --dns,
+                               --no-system-proxy)
+  down                 stop, restore routes / DNS / proxy
+  status               account + tunnel + traces in one shot
+  state                fast offline state as JSON (for the GUI)
+  ipinfo               egress ip/colo/warp as JSON (for the GUI)
+  trace [--direct]     cloudflare trace (ip / warp= / colo)
+  account              account details (type, paid tier, license)
+  license <key>        bind an existing paid-tier license key
+  verify               pre-flight checks
+
+state: $STATE_DIR
+EOF
+}
+
+CMD="${1:-help}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "$CMD" in
+  register) cmd_register "$@" ;;
+  up)       cmd_up "$@" ;;
+  down)     cmd_down "$@" ;;
+  status)   cmd_status "$@" ;;
+  state)    cmd_state "$@" ;;
+  ipinfo)   cmd_ipinfo "$@" ;;
+  trace)    cmd_trace "$@" ;;
+  account)  cmd_account "$@" ;;
+  license)  cmd_license "$@" ;;
+  verify)   cmd_verify "$@" ;;
+  help|-h|--help) usage ;;
+  *)        usage; exit 1 ;;
+esac

@@ -1,0 +1,14 @@
+# engines are fetched by fetch-engines.sh, never committed
+masque/usque
+singbox/sing-box-*/
+
+# built GUI (rebuild recipe in README)
+gui/Kilat
+gui/Kilat.app/
+
+# runtime artifacts
+*.log
+*.pid
+runtime.json
+resolv.conf.bak
+.DS_Store
