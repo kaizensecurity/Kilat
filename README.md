@@ -9,18 +9,6 @@ same service-side routing as the official (~580 MB) app, built on the
 MASQUE transport, in **28 KB of bash** plus two small engines. macOS and
 Linux. Official-style menu bar panel on macOS, first-class CLI everywhere.
 
-```
-  ┌─────────────────────────────┐
-  │           K I L A T         │
-  │                             │
-  │            ( ⏻ )            │   ← one tap: system-wide VPN
-  │                             │
-  │        Connected            │
-  │   104.28.237.48 · SIN ·     │
-  │        warp on              │
-  └─────────────────────────────┘
-```
-
 ---
 
 ## Why Kilat instead of the official app
